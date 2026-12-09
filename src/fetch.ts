@@ -1,5 +1,4 @@
 import { Stream, Readable, pipeline } from 'node:stream';
-import { Socket } from 'node:net';
 import * as https from 'node:https';
 import * as http from 'node:http';
 import * as url from 'node:url';
@@ -171,16 +170,33 @@ function createResponse(
   return response;
 }
 
-function attachRefLifetime(body: Readable, socket: Socket): void {
-  const { _read } = body;
-  body.on('close', () => {
-    socket.unref();
+function createBodyStream(
+  incoming: http.IncomingMessage,
+  body: Readable
+): ReadableStream<Uint8Array> {
+  const iterator = body[Symbol.asyncIterator]();
+  let started = false;
+  incoming.once('end', () => incoming.socket?.unref());
+  return new ReadableStream({
+    type: 'bytes',
+    async pull(controller) {
+      if (!started) {
+        started = true;
+        if (!incoming.readableEnded) incoming.socket?.ref();
+      }
+      const { value, done } = await iterator.next();
+      if (done) {
+        controller.close();
+        (controller.byobRequest as any)?.respond(0);
+      } else {
+        controller.enqueue(new Uint8Array(value));
+      }
+    },
+    async cancel() {
+      body.destroy();
+      await iterator.return?.();
+    },
   });
-  body._read = function _readRef(...args: Parameters<Readable['_read']>) {
-    body._read = _read;
-    socket.ref();
-    return _read.apply(this, args);
-  };
 }
 
 async function _fetch(
@@ -249,8 +265,9 @@ async function _fetch(
       }
     });
 
-    if (init?.connectTimeout == null) {
-      outgoing.once('socket', socket => {
+    outgoing.once('socket', socket => {
+      socket.ref();
+      if (init?.connectTimeout == null) {
         const onConnected = () => {
           if (!outgoing.destroyed) {
             outgoing.setTimeout(DEFAULT_RESPONSE_TIMEOUT);
@@ -267,8 +284,8 @@ async function _fetch(
             onConnected
           );
         }
-      });
-    }
+      }
+    });
 
     outgoing.on('response', _incoming => {
       if (signal?.aborted) {
@@ -277,7 +294,7 @@ async function _fetch(
 
       incoming = _incoming;
       incoming.setTimeout(0); // Forcefully disable timeout
-      incoming.socket.unref();
+      incoming.socket?.unref();
       incoming.on('error', destroy);
 
       const responseInit = {
@@ -345,30 +362,32 @@ async function _fetch(
         }
       }
 
-      let body: Readable | null = incoming;
-      const encoding = responseInit.headers
-        .get('Content-Encoding')
-        ?.toLowerCase();
+      let body: ReadableStream<Uint8Array> | null = null;
       if (
-        method === 'HEAD' ||
-        responseInit.status === 204 ||
-        responseInit.status === 304
+        method !== 'HEAD' &&
+        responseInit.status !== 204 &&
+        responseInit.status !== 304
       ) {
-        body = null;
-      } else if (encoding != null) {
-        responseInit.headers.set('Content-Encoding', encoding);
-        const decoders = createContentDecoders(encoding);
-        if (decoders.length) {
-          pipeline([body, ...decoders], destroy);
-          body = decoders[decoders.length - 1];
+        const encoding = responseInit.headers
+          .get('Content-Encoding')
+          ?.toLowerCase();
+        const decoders =
+          encoding == null ? [] : createContentDecoders(encoding);
+        if (encoding != null) {
+          responseInit.headers.set('Content-Encoding', encoding);
         }
-        outgoing.on('error', destroy);
-      }
-
-      // Re-ref the socket when the body starts being consumed to prevent
-      // early process exit, then unref when done to allow normal exit.
-      if (body != null) {
-        attachRefLifetime(body, incoming.socket);
+        if (decoders.length) {
+          pipeline([incoming, ...decoders], destroy);
+        } else if (
+          responseInit.headers.get('Content-Length') === '0' &&
+          !responseInit.headers.has('Transfer-Encoding')
+        ) {
+          incoming.resume();
+        }
+        body = createBodyStream(
+          incoming,
+          decoders[decoders.length - 1] ?? incoming
+        );
       }
 
       resolve(
