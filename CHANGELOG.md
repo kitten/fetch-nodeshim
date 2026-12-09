@@ -1,5 +1,12 @@
 # minifetch
 
+## 0.4.12
+
+### Patch Changes
+
+- Prevent decoded response streams from calling `.unref()` on reused keep-alive sockets after the underlying response has ended
+  Submitted by [@kitten](https://github.com/kitten) (See [#53](https://github.com/kitten/fetch-nodeshim/pull/53))
+
 ## 0.4.11
 
 ### Patch Changes
